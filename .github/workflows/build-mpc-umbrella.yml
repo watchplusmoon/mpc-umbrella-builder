@@ -1,0 +1,54 @@
+name: Build MPC Umbrella APK
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout builder repo
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Set up Gradle 9.6.0
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '9.6.0'
+
+      - name: Accept Android SDK Licenses
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null 2>&1 || true
+
+      - name: Clone & Patch Official VLC-Android into MPC Umbrella
+        run: |
+          chmod +x patch_mpc_umbrella.sh
+          ./patch_mpc_umbrella.sh vlc-android
+
+      - name: Generate Signing Keystore
+        run: |
+          keytool -genkey -v -keystore mpc-umbrella.keystore \
+            -alias mpcumbrella -keyalg RSA -keysize 2048 -validity 10000 \
+            -storepass mpcumbrella -keypass mpcumbrella \
+            -dname "CN=MPC Umbrella, O=CustomBuild, C=MY"
+
+      - name: Compile APK via Gradle
+        working-directory: vlc-android
+        run: |
+          echo "sdk.dir=$ANDROID_HOME" > local.properties
+          gradle :application:app:assembleRelease \
+            -Pandroid.injected.signing.store.file="$GITHUB_WORKSPACE/mpc-umbrella.keystore" \
+            -Pandroid.injected.signing.store.password=mpcumbrella \
+            -Pandroid.injected.signing.key.alias=mpcumbrella \
+            -Pandroid.injected.signing.key.password=mpcumbrella
+
+      - name: Upload Installable MPC Umbrella APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: MPC-Umbrella-APK
+          path: vlc-android/application/app/build/outputs/apk/**/*.apk
