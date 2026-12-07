@@ -12,30 +12,59 @@ cd "$REPO_DIR"
 python3 - << 'PY'
 import pathlib, re
 
-# 1. Rebrand applicationId to org.mpc.umbrella (supports both .gradle and .gradle.kts)
-gradle_candidates = [
+# 1. Remove missing native subprojects (:libvlcjni:libvlc, :medialibrary) from settings.gradle
+settings_path = pathlib.Path("settings.gradle")
+if settings_path.exists():
+    out_lines = []
+    for line in settings_path.read_text(encoding="utf-8").splitlines():
+        if re.match(r"^\s*include\s+", line):
+            mods = re.findall(r"""['"]([^'"]+)['"]""", line)
+            kept = []
+            for m in mods:
+                if m in (":libvlcjni:libvlc", ":medialibrary"):
+                    continue
+                rel = m.lstrip(":").replace(":", "/")
+                if pathlib.Path(rel).is_dir():
+                    kept.append(f"'{m}'")
+            if kept:
+                out_lines.append("include " + ", ".join(kept))
+        else:
+            out_lines.append(line)
+    settings_path.write_text("\n".join(out_lines) + "\n", encoding="utf-8")
+    print("Cleaned settings.gradle")
+
+# 2. Redirect any local :libvlcjni:libvlc or :medialibrary project refs to Maven Central prebuilt AARs
+for bg in pathlib.Path("application").rglob("build.gradle*"):
+    txt = bg.read_text(encoding="utf-8")
+    new_txt = re.sub(
+        r"""project\s*\(\s*['"]:libvlcjni:libvlc['"]\s*\)""",
+        '"org.videolan.android:libvlc-all:$rootProject.ext.libvlcVersion"',
+        txt,
+    )
+    new_txt = re.sub(
+        r"""project\s*\(\s*['"]:medialibrary['"]\s*\)""",
+        '"org.videolan.android:medialibrary-all:$rootProject.ext.medialibraryVersion"',
+        new_txt,
+    )
+    if new_txt != txt:
+        bg.write_text(new_txt, encoding="utf-8")
+        print(f"Redirected native deps to Maven Central in {bg}")
+
+# 3. Rebrand applicationId to org.mpc.umbrella
+for gf in [
     pathlib.Path("build.gradle"),
     pathlib.Path("build.gradle.kts"),
     pathlib.Path("application/app/build.gradle"),
     pathlib.Path("application/app/build.gradle.kts"),
-]
-for p in list(pathlib.Path("build-logic").rglob("*.kt")) if pathlib.Path("build-logic").exists() else []:
-    gradle_candidates.append(p)
-
-replaced_appid = False
-for gf in gradle_candidates:
+]:
     if gf.exists():
         txt = gf.read_text(encoding="utf-8")
         new_txt = txt.replace('"org.videolan.vlc"', '"org.mpc.umbrella"').replace("'org.videolan.vlc'", "'org.mpc.umbrella'")
         if new_txt != txt:
             gf.write_text(new_txt, encoding="utf-8")
-            replaced_appid = True
             print(f"Updated appId in {gf}")
 
-if not replaced_appid:
-    print("WARNING: appId literal not found in root Gradle scripts; continuing.")
-
-# 2. Rename displayed app name to MPC Umbrella
+# 4. Rename displayed app name to MPC Umbrella
 for strings_xml in pathlib.Path("application").rglob("strings.xml"):
     s = strings_xml.read_text(encoding="utf-8")
     if 'name="app_name_full"' in s or 'name="app_name"' in s:
@@ -43,7 +72,7 @@ for strings_xml in pathlib.Path("application").rglob("strings.xml"):
         s = re.sub(r'(<string name="app_name"[^>]*>).*?(</string>)', r'\1MPC Umbrella\2', s)
         strings_xml.write_text(s, encoding="utf-8")
 
-# 3. Apply Media Player Classic (MPC-HC) dark graphite + steel-blue palette
+# 5. Apply Media Player Classic (MPC-HC) dark graphite + steel-blue palette
 mpc_colors = {
     "orange500": "#3399FF",
     "orange600": "#2680EB",
@@ -69,7 +98,7 @@ for color_xml in pathlib.Path("application").rglob("colors.xml"):
     if changed:
         color_xml.write_text(c, encoding="utf-8")
 
-# 4. Inject GPU-accelerated live White Balance controller (preserves MediaCodec HW decoding)
+# 6. Inject GPU-accelerated live White Balance controller (preserves MediaCodec HW decoding)
 wb_dir = pathlib.Path("application/vlc-android/src/org/videolan/vlc/gui/video")
 wb_file = wb_dir / "MpcWhiteBalanceController.kt"
 wb_file.write_text("""package org.videolan.vlc.gui.video
@@ -293,19 +322,20 @@ class MpcWhiteBalanceController(
 }
 """, encoding="utf-8")
 
-# 5. Wire TextureView mode + MpcWhiteBalanceController into VideoPlayerActivity.kt
+# 7. Wire TextureView mode + MpcWhiteBalanceController into VideoPlayerActivity.kt
 vpa_path = wb_dir / "VideoPlayerActivity.kt"
 vpa = vpa_path.read_text(encoding="utf-8")
 
 if "mpcWhiteBalance" not in vpa:
-    vpa = vpa.replace(
-        "var videoLayout: VLCVideoLayout? = null",
-        "var videoLayout: VLCVideoLayout? = null\n    private var mpcWhiteBalance: MpcWhiteBalanceController? = null",
-        1,
+    vpa = re.sub(
+        r'(var videoLayout:\s*VLCVideoLayout\?\s*=\s*null)',
+        r'\1\n    private var mpcWhiteBalance: MpcWhiteBalanceController? = null',
+        vpa,
+        count=1,
     )
     vpa = re.sub(
-        r'attachViews\(\s*videoLayout!!,\s*displayManager,\s*ENABLE_SUBTITLES,\s*USE_TEXTURE_VIEW\s*\)',
-        'attachViews(videoLayout!!, displayManager, ENABLE_SUBTITLES, true)',
+        r'attachViews\(\s*([^,]+),\s*([^,]+),\s*([^,]+),\s*USE_TEXTURE_VIEW\s*\)',
+        r'attachViews(\1, \2, \3, true)',
         vpa,
     )
     anchor = "videoLayout = findViewById(R.id.video_layout)"
