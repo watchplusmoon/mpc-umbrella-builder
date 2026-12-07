@@ -12,57 +12,98 @@ cd "$REPO_DIR"
 python3 - << 'PY'
 import pathlib, re
 
-# 1. Remove missing native subprojects (:libvlcjni:libvlc, :medialibrary) from settings.gradle
-settings_path = pathlib.Path("settings.gradle")
-if settings_path.exists():
-    out_lines = []
-    for line in settings_path.read_text(encoding="utf-8").splitlines():
-        if re.match(r"^\s*include\s+", line):
-            mods = re.findall(r"""['"]([^'"]+)['"]""", line)
-            kept = []
-            for m in mods:
-                if m in (":libvlcjni:libvlc", ":medialibrary"):
-                    continue
-                rel = m.lstrip(":").replace(":", "/")
-                if pathlib.Path(rel).is_dir():
-                    kept.append(f"'{m}'")
-            if kept:
-                out_lines.append("include " + ", ".join(kept))
-        else:
-            out_lines.append(line)
-    settings_path.write_text("\n".join(out_lines) + "\n", encoding="utf-8")
-    print("Cleaned settings.gradle")
+# 1. Remove missing native subprojects (:libvlcjni:libvlc, :medialibrary) from BOTH settings.gradle.kts and settings.gradle
+def filter_mods(mods, is_kts):
+    kept = []
+    for m in mods:
+        if "libvlcjni" in m or m == ":medialibrary":
+            continue
+        rel = m.lstrip(":").replace(":", "/")
+        if pathlib.Path(rel).is_dir():
+            kept.append(f'"{m}"' if is_kts else f"'{m}'")
+    if not kept:
+        return "// removed missing native modules"
+    if is_kts:
+        return "include(" + ", ".join(kept) + ")"
+    return "include " + ", ".join(kept)
 
-# 2. Redirect any local :libvlcjni:libvlc or :medialibrary project refs to Maven Central prebuilt AARs
-for bg in pathlib.Path("application").rglob("build.gradle*"):
+cleaned_any_settings = False
+for sp in (pathlib.Path("settings.gradle.kts"), pathlib.Path("settings.gradle")):
+    if not sp.exists():
+        continue
+    is_kts = sp.name.endswith(".kts")
+    txt = sp.read_text(encoding="utf-8")
+
+    # Handle Kotlin DSL single-line and multi-line include(...)
+    txt = re.sub(
+        r"\binclude\s*\([^)]*\)",
+        lambda m: filter_mods(re.findall(r"""['"]([^'"]+)['"]""", m.group(0)), is_kts),
+        txt,
+        flags=re.DOTALL,
+    )
+    # Handle Groovy DSL include ':a', ':b'
+    txt = re.sub(
+        r"^[ \t]*include[ \t]+[^\n(]+",
+        lambda m: filter_mods(re.findall(r"""['"]([^'"]+)['"]""", m.group(0)), is_kts),
+        txt,
+        flags=re.MULTILINE,
+    )
+
+    # Comment out any remaining projectDir or direct line referencing libvlcjni or :medialibrary
+    final_lines = []
+    for line in txt.splitlines():
+        stripped = line.lstrip()
+        if not stripped.startswith("//") and (
+            "libvlcjni" in line or '":medialibrary"' in line or "':medialibrary'" in line
+        ):
+            final_lines.append("// " + line)
+        else:
+            final_lines.append(line)
+    txt = "\n".join(final_lines) + "\n"
+    sp.write_text(txt, encoding="utf-8")
+
+    active = "\n".join(l for l in txt.splitlines() if not l.lstrip().startswith("//"))
+    assert "libvlcjni" not in active, f"ERROR: libvlcjni still active in {sp}"
+    cleaned_any_settings = True
+    print(f"Cleaned {sp}:\n{txt}")
+
+assert cleaned_any_settings, "ERROR: Neither settings.gradle.kts nor settings.gradle found!"
+
+# 2. Redirect any local :libvlcjni:libvlc or :medialibrary project refs in all build.gradle(.kts) to Maven Central AARs
+for bg in list(pathlib.Path(".").rglob("build.gradle")) + list(pathlib.Path(".").rglob("build.gradle.kts")):
+    if any(part in ("libvlcjni", "medialibrary") for part in bg.parts):
+        continue
     txt = bg.read_text(encoding="utf-8")
     new_txt = re.sub(
         r"""project\s*\(\s*['"]:libvlcjni:libvlc['"]\s*\)""",
-        '"org.videolan.android:libvlc-all:$rootProject.ext.libvlcVersion"',
+        '"org.videolan.android:libvlc-all:3.7.6"',
         txt,
     )
     new_txt = re.sub(
         r"""project\s*\(\s*['"]:medialibrary['"]\s*\)""",
-        '"org.videolan.android:medialibrary-all:$rootProject.ext.medialibraryVersion"',
+        '"org.videolan.android:medialibrary-all:0.13.22"',
         new_txt,
     )
+    new_txt = new_txt.replace("projects.libvlcjni.libvlc", '"org.videolan.android:libvlc-all:3.7.6"')
+    new_txt = new_txt.replace("projects.medialibrary", '"org.videolan.android:medialibrary-all:0.13.22"')
     if new_txt != txt:
         bg.write_text(new_txt, encoding="utf-8")
-        print(f"Redirected native deps to Maven Central in {bg}")
+        print(f"Redirected native project refs to Maven Central in {bg}")
 
-# 3. Rebrand applicationId to org.mpc.umbrella
+# 3. Rebrand applicationId to org.mpc.umbrella (never touches module namespace in application/vlc-android)
 for gf in [
     pathlib.Path("build.gradle"),
     pathlib.Path("build.gradle.kts"),
     pathlib.Path("application/app/build.gradle"),
     pathlib.Path("application/app/build.gradle.kts"),
+    pathlib.Path("gradle/libs.versions.toml"),
 ]:
     if gf.exists():
         txt = gf.read_text(encoding="utf-8")
         new_txt = txt.replace('"org.videolan.vlc"', '"org.mpc.umbrella"').replace("'org.videolan.vlc'", "'org.mpc.umbrella'")
         if new_txt != txt:
             gf.write_text(new_txt, encoding="utf-8")
-            print(f"Updated appId in {gf}")
+            print(f"Updated applicationId in {gf}")
 
 # 4. Rename displayed app name to MPC Umbrella
 for strings_xml in pathlib.Path("application").rglob("strings.xml"):
@@ -328,14 +369,14 @@ vpa = vpa_path.read_text(encoding="utf-8")
 
 if "mpcWhiteBalance" not in vpa:
     vpa = re.sub(
-        r'(var videoLayout:\s*VLCVideoLayout\?\s*=\s*null)',
-        r'\1\n    private var mpcWhiteBalance: MpcWhiteBalanceController? = null',
+        r"(var videoLayout:\s*VLCVideoLayout\?\s*=\s*null)",
+        r"\1\n    private var mpcWhiteBalance: MpcWhiteBalanceController? = null",
         vpa,
         count=1,
     )
     vpa = re.sub(
-        r'attachViews\(\s*([^,]+),\s*([^,]+),\s*([^,]+),\s*USE_TEXTURE_VIEW\s*\)',
-        r'attachViews(\1, \2, \3, true)',
+        r"attachViews\(\s*([^,]+),\s*([^,]+),\s*([^,]+),\s*USE_TEXTURE_VIEW\s*\)",
+        r"attachViews(\1, \2, \3, true)",
         vpa,
     )
     anchor = "videoLayout = findViewById(R.id.video_layout)"
@@ -348,6 +389,7 @@ if "mpcWhiteBalance" not in vpa:
                      "        }",
             1,
         )
+        print("Hooked MpcWhiteBalanceController into VideoPlayerActivity.kt")
     vpa_path.write_text(vpa, encoding="utf-8")
 
 print("MPC_UMBRELLA_PATCH_COMPLETE")
